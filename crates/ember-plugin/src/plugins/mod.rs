@@ -12,6 +12,7 @@ mod send_timestamps;
 mod silent_typing;
 mod text_replace;
 mod unindent;
+mod view_raw;
 
 use crate::Plugin;
 
@@ -23,5 +24,6 @@ pub fn builtins() -> Vec<Box<dyn Plugin>> {
         Box::new(silent_typing::SilentTyping),
         Box::new(text_replace::TextReplace),
         Box::new(unindent::Unindent),
+        Box::new(view_raw::ViewRaw),
     ]
 }

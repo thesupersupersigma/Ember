@@ -38,6 +38,8 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+mod accessories;
+mod gpui;
 mod plugins;
 
 // =========================================================================
@@ -121,6 +123,27 @@ pub struct EventInfo<'a> {
     pub name: &'a str,
 }
 
+/// Read-only view of a message, handed to an accessory provider.
+pub struct MessageInfo {
+    /// Discord snowflake of the message the row is rendering.
+    pub message_id: u64,
+    /// The message's raw JSON, when a source is wired. `None` in v1: reading a
+    /// message by id from Discord's memory needs the `to_value` locator, which
+    /// is not built here, so providers that need content no-op. The field is the
+    /// extension point for that future capability.
+    pub raw_json: Option<String>,
+}
+
+/// One accessory a plugin renders below a message. `text` may contain `\n`; each
+/// non-empty line becomes its own styled row. `color` is `0xAARRGGBB`
+/// (`0x00RRGGBB` treated as opaque); `None` renders in the muted default.
+pub struct Accessory {
+    /// Lower sorts first (closer to the message).
+    pub priority: i32,
+    pub text: String,
+    pub color: Option<u32>,
+}
+
 /// Registration context handed to [`Plugin::register`].
 pub struct PluginCtx;
 
@@ -145,6 +168,16 @@ impl PluginCtx {
             filter,
             handler: Box::new(handler),
         });
+    }
+
+    /// Register a provider of accessories rendered below each message. Runs on
+    /// the GPUI render thread (immediate-mode: once per visible row per frame),
+    /// so the handler must be fast and never block.
+    pub fn on_message_accessory<F>(&mut self, handler: F)
+    where
+        F: Fn(&MessageInfo) -> Vec<Accessory> + Send + Sync + 'static,
+    {
+        accessory_providers().lock().unwrap().push(Box::new(handler));
     }
 }
 
@@ -178,6 +211,13 @@ struct RegisteredEventHook {
 fn event_hooks() -> &'static Mutex<Vec<RegisteredEventHook>> {
     static EVENT_HOOKS: OnceLock<Mutex<Vec<RegisteredEventHook>>> = OnceLock::new();
     EVENT_HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+type AccessoryProvider = Box<dyn Fn(&MessageInfo) -> Vec<Accessory> + Send + Sync>;
+
+pub(crate) fn accessory_providers() -> &'static Mutex<Vec<AccessoryProvider>> {
+    static PROVIDERS: OnceLock<Mutex<Vec<AccessoryProvider>>> = OnceLock::new();
+    PROVIDERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 // =========================================================================
@@ -476,6 +516,10 @@ pub fn install() -> Result<(), String> {
             Err(e) => log(&format!("ember-plugin: gateway hook skipped: {e}")),
         }
 
+        // 5b. Install native UI message-accessory hook (non-fatal, and itself
+        // gated behind GPUI builder resolution — never blocks Discord).
+        accessories::install(base, text, rdata, pdata);
+
         // 6. Register built-in plugins
         let mut ctx = PluginCtx;
         for plugin in plugins::builtins() {
@@ -703,7 +747,7 @@ fn api_path(url: &str) -> Option<&str> {
 /// Install a 14-byte absolute jump at `target` redirecting to `detour`.
 /// Returns a raw trampoline pointer to the original code (caller transmutes
 /// to the correct function type).
-unsafe fn install_inline_hook(
+pub(crate) unsafe fn install_inline_hook(
     target: *mut u8,
     detour: *const (),
 ) -> Result<*const (), String> {
@@ -807,6 +851,9 @@ fn safe_prologue_len(code: &[u8], min: usize) -> Result<usize, String> {
             }
             // mov dword [rsp+disp8], imm32 (C7 44 24 xx + imm32)
             0xC7 if code.get(pos + 1..pos + 3) == Some(&[0x44, 0x24]) => pos += 8,
+            // mov r32, imm32 (B8..BF + imm32) — e.g. the row prologue's
+            // `mov eax, frame_size` before `call __chkstk`. No RIP operand.
+            0xB8..=0xBF => pos += 5,
             _ => break,
         }
     }
@@ -825,7 +872,7 @@ fn safe_prologue_len(code: &[u8], min: usize) -> Result<usize, String> {
 // =========================================================================
 
 /// First occurrence of `needle` in `haystack`.
-fn memfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn memfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|w| w == needle)
@@ -852,9 +899,61 @@ fn find_lea_to(text: &[u8], text_va: usize, target_va: usize) -> Option<usize> {
     None
 }
 
+/// Every `lea reg, [rip+disp32]` whose computed target equals `target_va`,
+/// returned as absolute virtual addresses of the `lea` instructions.
+pub(crate) fn find_all_leas_to(text: &[u8], text_va: usize, target_va: usize) -> Vec<usize> {
+    const RIP_MODRM: [u8; 8] = [0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D];
+    let mut out = Vec::new();
+    for i in 0..text.len().saturating_sub(7) {
+        if (text[i] == 0x48 || text[i] == 0x4C)
+            && text[i + 1] == 0x8D
+            && RIP_MODRM.contains(&text[i + 2])
+        {
+            let disp = i32::from_le_bytes([text[i + 3], text[i + 4], text[i + 5], text[i + 6]]);
+            let next_ip = text_va + i + 7;
+            if next_ip.checked_add_signed(disp as isize) == Some(target_va) {
+                out.push(text_va + i);
+            }
+        }
+    }
+    out
+}
+
+/// Function starts (RVAs) that contain an `E8 rel32` call to `callee_rva`.
+///
+/// shortcut: a naive `0xE8` scan admits byte-aligned false positives, but the
+/// exact `target == callee_rva` filter makes a stray rel32 landing on the callee
+/// start astronomically unlikely; callers validate by prologue + uniqueness.
+/// Upgrade to a decoded call index if ever used on a hot path.
+pub(crate) fn find_callers(
+    base: *const u8,
+    text: &[u8],
+    text_off: usize,
+    pdata: (usize, usize),
+    callee_rva: usize,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 5 <= text.len() {
+        if text[i] == 0xE8 {
+            let rel = i32::from_le_bytes([text[i + 1], text[i + 2], text[i + 3], text[i + 4]]);
+            let site_rva = text_off + i;
+            if (site_rva + 5).checked_add_signed(rel as isize) == Some(callee_rva) {
+                if let Ok((begin, _)) = pdata_lookup(base, pdata, site_rva) {
+                    if !out.contains(&begin) {
+                        out.push(begin);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Binary-search .pdata (sorted `RUNTIME_FUNCTION` array) for the function
 /// containing `rva`. Returns `(begin_rva, end_rva)`.
-fn pdata_lookup(
+pub(crate) fn pdata_lookup(
     base: *const u8,
     pdata: (usize, usize),
     rva: usize,
@@ -986,7 +1085,7 @@ unsafe fn main_module_range() -> Result<(*const u8, usize), String> {
     }
 }
 
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     use std::io::Write;
     if let Ok(mut dir) = std::env::var("TEMP") {
         dir.push_str("\\ember.log");
@@ -1171,6 +1270,57 @@ mod tests {
 
         assert_eq!(find_lea_to(&code, text_va, target_va), Some(4));
         assert_eq!(find_lea_to(&code, text_va, 0x9999), None);
+    }
+
+    #[test]
+    fn find_all_leas_finds_each_reference() {
+        let text_va = 0x1000usize;
+        let target = 0x5000usize;
+        let mut code = vec![0x90u8; 40];
+        // two `lea rcx, [rip+disp]` at offsets 4 and 20, both to `target`.
+        for &off in &[4usize, 20] {
+            let disp = (target as i64 - (text_va as i64 + off as i64 + 7)) as i32;
+            let b = disp.to_le_bytes();
+            code[off] = 0x48;
+            code[off + 1] = 0x8D;
+            code[off + 2] = 0x0D;
+            code[off + 3..off + 7].copy_from_slice(&b);
+        }
+        assert_eq!(
+            find_all_leas_to(&code, text_va, target),
+            vec![text_va + 4, text_va + 20]
+        );
+        assert!(find_all_leas_to(&code, text_va, 0x9999).is_empty());
+    }
+
+    #[test]
+    fn find_callers_resolves_e8_through_pdata() {
+        // Fake image: an E8 call at text off 0x100 to the function at RVA 0x200,
+        // the call site living in the function [0x50, 0x150) per .pdata.
+        let mut img = vec![0u8; 0x400];
+        let rel = (0x200i64 - (0x100i64 + 5)) as i32;
+        img[0x100] = 0xE8;
+        img[0x101..0x105].copy_from_slice(&rel.to_le_bytes());
+        // .pdata at 0x300: one RUNTIME_FUNCTION {begin:0x50, end:0x150, unwind:0}
+        img[0x300..0x304].copy_from_slice(&0x50u32.to_le_bytes());
+        img[0x304..0x308].copy_from_slice(&0x150u32.to_le_bytes());
+        let base = img.as_ptr();
+        let text = &img[0..0x300];
+        let callers = find_callers(base, text, 0, (0x300, 12), 0x200);
+        assert_eq!(callers, vec![0x50]);
+        // no call targets this address
+        assert!(find_callers(base, text, 0, (0x300, 12), 0x999).is_empty());
+    }
+
+    #[test]
+    fn safe_prologue_row_renderer() {
+        // MessageRow::render: 8 pushes then `mov eax, imm32` (17 bytes).
+        let code: &[u8] = &[
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, // 12 pushes
+            0xB8, 0x00, 0x10, 0x00, 0x00, // mov eax, 0x1000
+            0xE8, // call (stops here)
+        ];
+        assert_eq!(safe_prologue_len(code, 14).unwrap(), 17);
     }
 
     #[test]
