@@ -82,37 +82,47 @@ const REPLACEMENT: [u8; 3] = [0xB0, 0x02, 0xC3];
 /// How long to wait before the anti-tamper re-read check (ms).
 const RECHECK_AFTER_MS: u32 = 5_000;
 
-// ── Build-expiry time bomb (task 14, build 0.1.0.2208) ──────────────────
+// ── Build-expiry banner / hard screen (task 14, build 0.1.0.2208) ───────
 //
-// `libdiscord::build_expiry::BuildExpiryClock` is a selector model that
-// reports OK / expiring / expired. ONE function, `sub_147FE6560`
-// (RVA +0x7FE6560), computes that 3-state enum from (expiry_timestamp, now):
-//   tag 0 = OK, tag 1 = expiring  -> the nag banner, tag 2 = expired
-//   -> the "Build expired" hard screen.
-// Both the banner and the hard screen read the SAME enum, so forcing tag 0 at
-// the single producer defeats both (and any other consumer of the clock). The
-// expiry base is a runtime/server-populated global (0 on disk), so there is no
-// baked-in constant to patch — we neutralize the decision instead.
-// See docs/map/14_build_expiry.md.
+// `libdiscord::build_expiry::BuildExpiryClock` is a REACTIVE selector model
+// (tag 0 = OK, 1 = expiring -> "This build expires in N days" banner, 2 =
+// expired -> hard "Build expired" screen). The decision fn `sub_147FE6560`
+// only *computes* that tag; it is memoized and the tag is CACHED in the model
+// node at `model + 0x40`. The UI reads the cached tag at render time and never
+// re-runs the decision fn — so task 14's original patch of the producer, which
+// ember applies after the value was already cached at startup, changed nothing
+// on screen (the banner still showed). We patch the two RENDER gates that read
+// the cached tag instead; both run on every UI build, so they are
+// cache-independent. See docs/map/14_build_expiry.md.
+//
+// Each gate is a one-byte flip located by a masked signature with a stable
+// anchor, verified before writing, and patched independently (a miss on one is
+// logged and never blocks the other or crashes Discord).
 
-/// Signature for the BuildExpiryClock decision fn `sub_147FE6560`: its 4-case
-/// jump-table switch on the enum-input discriminant byte `[rdx+0x11]`.
-/// Wildcards: the `ja` rel8 (byte 9) and the `lea r9, jpt` rel32 (bytes
-/// 13..16) — both move every build. Verified unique in 0.1.0.2208.
-const CLOCK_SIG: &str =
-    "0F B6 42 11 48 83 F8 03 77 ?? 4C 8D 0D ?? ?? ?? ?? 4D 63 14 81 4D 01 CA 41 FF E2";
+/// Gate 1 — banner render shim `sub_147122BD0` (+0x7122BD0), the sole reader
+/// that turns tag==1 into the banner (its only caller is the consumer below):
+///   `push rsi; sub rsp,20h; cmp dword[rdx+30h],1; jnz None; mov edx,[rdx+34h]`
+/// Masked byte 9 is the `jnz`; flipping it to an unconditional `jmp` (same
+/// rel8 target) makes the shim always return None, so no banner is built —
+/// whatever the cached tag says. Unique in 0.1.0.2208 (the `cmp [rdx+30h],1 /
+/// mov edx,[rdx+34h]` pair anchors it).
+const BANNER_SIG: &str = "56 48 83 EC 20 83 7A 30 01 ?? 14 8B 52 34 48 89 CE";
+const BANNER_PATCH_OFF: usize = 9;
+const BANNER_EXPECT: u8 = 0x75; // jnz rel8 (branch over the banner build)
+const BANNER_WRITE: u8 = 0xEB; // jmp rel8 -> unconditionally take the "None" path
 
-/// Leading opcodes we expect at the match (`movzx eax,[rdx+11h]; cmp rax,3;`
-/// `ja`) before writing. We refuse to patch if they don't match.
-const CLOCK_PROLOGUE: [u8; 9] = [0x0F, 0xB6, 0x42, 0x11, 0x48, 0x83, 0xF8, 0x03, 0x77];
-
-/// Replacement over the first 10 bytes: `mov dword ptr [rcx],0 ; mov rax,rcx ;`
-/// `ret`. `rcx` is the output enum; writing tag 0 and returning it (in rax, as
-/// the ABI requires) makes the clock always report "not expiring / not
-/// expired". The fn has no prologue to preserve, so the stack stays balanced
-/// and the rest becomes dead code (the switch is the only path in).
-const CLOCK_REPLACEMENT: [u8; 10] =
-    [0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC8, 0xC3];
+/// Gate 2 — hard-screen tag check inside the "Build expired" builder
+/// `sub_144A44984` (+0x4A44984; the only xref of the "Build expired" string):
+///   `mov [rbp+5A0h],r12 ; cmp dword[r12+40h],2 ; jz build_expired_screen`
+/// The `mov [rbp+5A0h],r12` frame store makes the match unique — the bare
+/// `cmp [r12+40h],2 / jz` occurs 3x in the image. Masked byte 12 is the
+/// compared immediate `2`; raising it to `3` (an unreachable tag — the enum is
+/// a closed 0/1/2) makes the `jz` never fire, so the builder always takes the
+/// "not expired" path and the hard screen is never shown.
+const SCREEN_SIG: &str = "4C 89 A5 A0 05 00 00 41 83 7C 24 40 ?? 74";
+const SCREEN_PATCH_OFF: usize = 12;
+const SCREEN_EXPECT: u8 = 0x02; // cmp imm8 == 2 (expired tag)
+const SCREEN_WRITE: u8 = 0x03; // compare against a tag that never occurs
 
 /// The AUMID Ember owns — the installer sets this on shortcuts and this DLL
 /// sets it on the running process.  Both sides must use the same literal.
@@ -180,12 +190,10 @@ extern "system" fn worker(_param: *mut c_void) -> u32 {
         }
     };
 
-    // Defeat the build-expiry time bomb (task 14). Independent of the gate
-    // patch — runs whether or not that succeeded, and never affects `rc`.
-    match apply_expiry_defeat() {
-        Ok(site) => log(&format!("ember: build expiry defeated at {site:p}")),
-        Err(e) => log(&format!("ember: build expiry patch skipped: {e}")),
-    }
+    // Suppress the build-expiry banner + hard "Build expired" screen (task 14).
+    // Independent of the gate patch — runs whether or not that succeeded, logs
+    // per gate, and never affects `rc`.
+    apply_expiry_defeat();
 
     // Set AUMID on Discord's window via property store (timing-proof).
     set_window_aumid();
@@ -247,50 +255,82 @@ fn apply_unlock() -> Result<*mut u8, String> {
     }
 }
 
-/// Defeat the build-expiry time bomb (task 14): locate the BuildExpiryClock
-/// decision fn by signature in the live `.text` and force it to always report
-/// state 0 ("not expiring / not expired"). Returns the patched site.
+/// Suppress the build-expiry banner and the hard "Build expired" screen (task
+/// 14) by patching the two render gates that read the cached expiry tag.
 ///
-/// Fail-safe like `apply_unlock`: any miss/mismatch is an `Err` the caller
-/// logs — it never crashes Discord.
-fn apply_expiry_defeat() -> Result<*mut u8, String> {
+/// Fail-safe like `apply_unlock`: each gate is located, verified, and patched
+/// on its own; any miss/mismatch is logged and never crashes Discord. Nothing
+/// here depends on *when* ember is injected, because the gates run per render
+/// (unlike the original producer patch, whose value was cached before we ran).
+fn apply_expiry_defeat() {
     // SAFETY: reads only the main module's own mapped image; the base/size come
     // from GetModuleInformation and every pointer stays within [base, base+size).
     unsafe {
-        let (base, size) = main_module_range()?;
-        let (text_off, text_len) = text_section(base, size)?;
+        let (base, size) = match main_module_range() {
+            Ok(v) => v,
+            Err(e) => {
+                log(&format!("ember: build-expiry patch skipped: {e}"));
+                return;
+            }
+        };
+        let (text_off, text_len) = match text_section(base, size) {
+            Ok(v) => v,
+            Err(e) => {
+                log(&format!("ember: build-expiry patch skipped: {e}"));
+                return;
+            }
+        };
         let text = std::slice::from_raw_parts(base.add(text_off), text_len);
 
-        let pat = Pattern::parse(CLOCK_SIG).map_err(|e| format!("bad signature: {e}"))?;
+        for (sig, off, expect, write, what) in [
+            (BANNER_SIG, BANNER_PATCH_OFF, BANNER_EXPECT, BANNER_WRITE, "banner"),
+            (SCREEN_SIG, SCREEN_PATCH_OFF, SCREEN_EXPECT, SCREEN_WRITE, "screen"),
+        ] {
+            match patch_expiry_gate(base, text_off, text, sig, off, expect, write) {
+                Ok(site) => log(&format!("ember: build-expiry {what} suppressed at {site:p}")),
+                Err(e) => log(&format!("ember: build-expiry {what} patch skipped: {e}")),
+            }
+        }
+    }
+}
+
+/// Locate a unique masked signature in `.text`, confirm the single byte we mean
+/// to change still holds `expect`, then overwrite it with `write`. Returns the
+/// patched site. Any miss (not found / not unique / byte mismatch) is an `Err`
+/// the caller logs.
+///
+/// # Safety
+/// `base`/`text_off`/`text` must describe the live main module's mapped `.text`,
+/// as produced by `main_module_range` + `text_section`.
+unsafe fn patch_expiry_gate(
+    base: *const u8,
+    text_off: usize,
+    text: &[u8],
+    sig: &str,
+    patch_off: usize,
+    expect: u8,
+    write: u8,
+) -> Result<*mut u8, String> {
+    unsafe {
+        let pat = Pattern::parse(sig).map_err(|e| format!("bad signature: {e}"))?;
         let matches = pat.find_all(text);
         if matches.is_empty() {
-            return Err("BuildExpiryClock signature not found — build may differ \
-                        from 0.1.0.2208"
-                .into());
+            return Err("signature not found — build may differ from 0.1.0.2208".into());
         }
         if matches.len() > 1 {
-            // The clock sig is expected to be unique; if not, don't guess.
-            return Err(format!(
-                "BuildExpiryClock signature matched {} times (expected 1)",
-                matches.len()
-            ));
+            // Each gate sig is expected to be unique; if not, don't guess.
+            return Err(format!("signature matched {} times (expected 1)", matches.len()));
         }
         // In the mapped image, section offset == RVA, so .text starts at text_off.
-        let clock_rva = text_off + matches[0];
-        let site = base.add(clock_rva) as *mut u8;
-
-        let current = std::slice::from_raw_parts(site, CLOCK_PROLOGUE.len());
-        if current != CLOCK_PROLOGUE {
+        let rva = text_off + matches[0] + patch_off;
+        let site = base.add(rva) as *mut u8;
+        let current = *site;
+        if current != expect {
             return Err(format!(
-                "BuildExpiryClock prologue mismatch at RVA +0x{clock_rva:x}: expected \
-                 {CLOCK_PROLOGUE:02X?}, found {current:02X?}"
+                "byte mismatch at RVA +0x{rva:x}: expected {expect:#04X}, found {current:#04X}"
             ));
         }
-
-        log(&format!(
-            "ember: BuildExpiryClock @ RVA +0x{clock_rva:x}; forcing state 0 (not expiring)"
-        ));
-        write_code(site, &CLOCK_REPLACEMENT)?;
+        write_code(site, &[write])?;
         Ok(site)
     }
 }
@@ -721,36 +761,49 @@ fn log(msg: &str) {
 mod tests {
     use super::*;
 
-    // The expiry patch's signature and replacement are build-critical constants;
-    // these guard against typos without needing Discord present.
+    // The two build-expiry gate signatures and the bytes we flip are
+    // build-critical constants; these guard against typos without needing
+    // Discord present (the real bytes are embedded as fixtures from the IDB).
 
     #[test]
-    fn clock_signature_matches_the_switch_prologue() {
-        // A synthetic .text window: filler, then the real 27-byte switch
-        // prologue (concrete bytes in the wildcard slots), then filler.
-        let prologue: [u8; 27] = [
-            0x0F, 0xB6, 0x42, 0x11, 0x48, 0x83, 0xF8, 0x03, 0x77, 0x68, // 0x68 = `ja` rel8
-            0x4C, 0x8D, 0x0D, 0x7B, 0x6E, 0x37, 0x0E, // `lea r9, jpt` rel32
-            0x4D, 0x63, 0x14, 0x81, 0x4D, 0x01, 0xCA, 0x41, 0xFF, 0xE2,
+    fn banner_sig_lands_on_the_jnz_we_flip() {
+        // Real shim prologue (concrete byte in the masked slot), framed by filler.
+        let prologue: [u8; 22] = [
+            0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x7A, 0x30, 0x01, // push;sub;cmp[rdx+30h],1
+            0x75, 0x14, // jnz None  (masked byte 9)
+            0x8B, 0x52, 0x34, 0x48, 0x89, 0xCE, // mov edx,[rdx+34h]; mov rsi,rcx
+            0xE8, 0xBA, 0x43, 0xEC, 0x00, // call rel32 (outside the sig)
         ];
         let mut hay = vec![0x90u8; 7];
         hay.extend_from_slice(&prologue);
         hay.extend_from_slice(&[0x90; 5]);
 
-        let pat = Pattern::parse(CLOCK_SIG).expect("CLOCK_SIG parses");
-        assert_eq!(pat.find_all(&hay), vec![7], "sig lands at the function start");
-
-        // CLOCK_PROLOGUE is the opcode prefix we re-verify before writing.
-        assert_eq!(&prologue[..CLOCK_PROLOGUE.len()], CLOCK_PROLOGUE);
+        let pat = Pattern::parse(BANNER_SIG).expect("BANNER_SIG parses");
+        assert_eq!(pat.find_all(&hay), vec![7], "sig lands at the shim start");
+        // The byte we flip is the `jnz`; it becomes an unconditional `jmp`.
+        assert_eq!(hay[7 + BANNER_PATCH_OFF], BANNER_EXPECT);
+        assert_eq!(BANNER_EXPECT, 0x75); // jnz rel8
+        assert_eq!(BANNER_WRITE, 0xEB); // jmp rel8 (same target -> always None)
     }
 
     #[test]
-    fn clock_replacement_is_wellformed() {
-        // mov dword ptr [rcx],0 ; mov rax,rcx ; ret — 10 bytes, same length as
-        // the movzx/cmp/`ja` it overwrites.
-        assert_eq!(CLOCK_REPLACEMENT.len(), CLOCK_PROLOGUE.len() + 1);
-        assert_eq!(&CLOCK_REPLACEMENT[..2], &[0xC7, 0x01]); // mov dword [rcx], imm32
-        assert_eq!(&CLOCK_REPLACEMENT[2..6], &[0, 0, 0, 0]); // imm32 = 0 (tag 0)
-        assert_eq!(&CLOCK_REPLACEMENT[6..], &[0x48, 0x89, 0xC8, 0xC3]); // mov rax,rcx ; ret
+    fn screen_sig_lands_on_the_cmp_immediate() {
+        // Real hard-screen gate: frame store (the unique anchor) + cmp tag,2 + jz.
+        let gate: [u8; 15] = [
+            0x4C, 0x89, 0xA5, 0xA0, 0x05, 0x00, 0x00, // mov [rbp+5A0h], r12
+            0x41, 0x83, 0x7C, 0x24, 0x40, 0x02, // cmp dword[r12+40h],2 (masked byte 12)
+            0x74, 0x1E, // jz build_expired_screen
+        ];
+        let mut hay = vec![0x90u8; 7];
+        hay.extend_from_slice(&gate);
+        hay.extend_from_slice(&[0x90; 5]);
+
+        let pat = Pattern::parse(SCREEN_SIG).expect("SCREEN_SIG parses");
+        assert_eq!(pat.find_all(&hay), vec![7], "sig lands at the frame store");
+        // We bump the compared immediate from the `expired` tag (2) to an
+        // unreachable tag (3), so the jz to the hard screen never fires.
+        assert_eq!(hay[7 + SCREEN_PATCH_OFF], SCREEN_EXPECT);
+        assert_eq!(SCREEN_EXPECT, 0x02);
+        assert_eq!(SCREEN_WRITE, 0x03);
     }
 }
