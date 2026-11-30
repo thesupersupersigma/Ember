@@ -82,6 +82,38 @@ const REPLACEMENT: [u8; 3] = [0xB0, 0x02, 0xC3];
 /// How long to wait before the anti-tamper re-read check (ms).
 const RECHECK_AFTER_MS: u32 = 5_000;
 
+// ── Build-expiry time bomb (task 14, build 0.1.0.2208) ──────────────────
+//
+// `libdiscord::build_expiry::BuildExpiryClock` is a selector model that
+// reports OK / expiring / expired. ONE function, `sub_147FE6560`
+// (RVA +0x7FE6560), computes that 3-state enum from (expiry_timestamp, now):
+//   tag 0 = OK, tag 1 = expiring  -> the nag banner, tag 2 = expired
+//   -> the "Build expired" hard screen.
+// Both the banner and the hard screen read the SAME enum, so forcing tag 0 at
+// the single producer defeats both (and any other consumer of the clock). The
+// expiry base is a runtime/server-populated global (0 on disk), so there is no
+// baked-in constant to patch — we neutralize the decision instead.
+// See docs/map/14_build_expiry.md.
+
+/// Signature for the BuildExpiryClock decision fn `sub_147FE6560`: its 4-case
+/// jump-table switch on the enum-input discriminant byte `[rdx+0x11]`.
+/// Wildcards: the `ja` rel8 (byte 9) and the `lea r9, jpt` rel32 (bytes
+/// 13..16) — both move every build. Verified unique in 0.1.0.2208.
+const CLOCK_SIG: &str =
+    "0F B6 42 11 48 83 F8 03 77 ?? 4C 8D 0D ?? ?? ?? ?? 4D 63 14 81 4D 01 CA 41 FF E2";
+
+/// Leading opcodes we expect at the match (`movzx eax,[rdx+11h]; cmp rax,3;`
+/// `ja`) before writing. We refuse to patch if they don't match.
+const CLOCK_PROLOGUE: [u8; 9] = [0x0F, 0xB6, 0x42, 0x11, 0x48, 0x83, 0xF8, 0x03, 0x77];
+
+/// Replacement over the first 10 bytes: `mov dword ptr [rcx],0 ; mov rax,rcx ;`
+/// `ret`. `rcx` is the output enum; writing tag 0 and returning it (in rax, as
+/// the ABI requires) makes the clock always report "not expiring / not
+/// expired". The fn has no prologue to preserve, so the stack stays balanced
+/// and the rest becomes dead code (the switch is the only path in).
+const CLOCK_REPLACEMENT: [u8; 10] =
+    [0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC8, 0xC3];
+
 /// The AUMID Ember owns — the installer sets this on shortcuts and this DLL
 /// sets it on the running process.  Both sides must use the same literal.
 const EMBER_AUMID: &str = "com.thesupersupersigma.ember";
@@ -148,6 +180,13 @@ extern "system" fn worker(_param: *mut c_void) -> u32 {
         }
     };
 
+    // Defeat the build-expiry time bomb (task 14). Independent of the gate
+    // patch — runs whether or not that succeeded, and never affects `rc`.
+    match apply_expiry_defeat() {
+        Ok(site) => log(&format!("ember: build expiry defeated at {site:p}")),
+        Err(e) => log(&format!("ember: build expiry patch skipped: {e}")),
+    }
+
     // Set AUMID on Discord's window via property store (timing-proof).
     set_window_aumid();
     rc
@@ -204,6 +243,54 @@ fn apply_unlock() -> Result<*mut u8, String> {
             text_off + caller
         ));
         write_code(site, &REPLACEMENT)?;
+        Ok(site)
+    }
+}
+
+/// Defeat the build-expiry time bomb (task 14): locate the BuildExpiryClock
+/// decision fn by signature in the live `.text` and force it to always report
+/// state 0 ("not expiring / not expired"). Returns the patched site.
+///
+/// Fail-safe like `apply_unlock`: any miss/mismatch is an `Err` the caller
+/// logs — it never crashes Discord.
+fn apply_expiry_defeat() -> Result<*mut u8, String> {
+    // SAFETY: reads only the main module's own mapped image; the base/size come
+    // from GetModuleInformation and every pointer stays within [base, base+size).
+    unsafe {
+        let (base, size) = main_module_range()?;
+        let (text_off, text_len) = text_section(base, size)?;
+        let text = std::slice::from_raw_parts(base.add(text_off), text_len);
+
+        let pat = Pattern::parse(CLOCK_SIG).map_err(|e| format!("bad signature: {e}"))?;
+        let matches = pat.find_all(text);
+        if matches.is_empty() {
+            return Err("BuildExpiryClock signature not found — build may differ \
+                        from 0.1.0.2208"
+                .into());
+        }
+        if matches.len() > 1 {
+            // The clock sig is expected to be unique; if not, don't guess.
+            return Err(format!(
+                "BuildExpiryClock signature matched {} times (expected 1)",
+                matches.len()
+            ));
+        }
+        // In the mapped image, section offset == RVA, so .text starts at text_off.
+        let clock_rva = text_off + matches[0];
+        let site = base.add(clock_rva) as *mut u8;
+
+        let current = std::slice::from_raw_parts(site, CLOCK_PROLOGUE.len());
+        if current != CLOCK_PROLOGUE {
+            return Err(format!(
+                "BuildExpiryClock prologue mismatch at RVA +0x{clock_rva:x}: expected \
+                 {CLOCK_PROLOGUE:02X?}, found {current:02X?}"
+            ));
+        }
+
+        log(&format!(
+            "ember: BuildExpiryClock @ RVA +0x{clock_rva:x}; forcing state 0 (not expiring)"
+        ));
+        write_code(site, &CLOCK_REPLACEMENT)?;
         Ok(site)
     }
 }
@@ -627,5 +714,43 @@ fn log(msg: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&dir) {
             let _ = writeln!(f, "{msg}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The expiry patch's signature and replacement are build-critical constants;
+    // these guard against typos without needing Discord present.
+
+    #[test]
+    fn clock_signature_matches_the_switch_prologue() {
+        // A synthetic .text window: filler, then the real 27-byte switch
+        // prologue (concrete bytes in the wildcard slots), then filler.
+        let prologue: [u8; 27] = [
+            0x0F, 0xB6, 0x42, 0x11, 0x48, 0x83, 0xF8, 0x03, 0x77, 0x68, // 0x68 = `ja` rel8
+            0x4C, 0x8D, 0x0D, 0x7B, 0x6E, 0x37, 0x0E, // `lea r9, jpt` rel32
+            0x4D, 0x63, 0x14, 0x81, 0x4D, 0x01, 0xCA, 0x41, 0xFF, 0xE2,
+        ];
+        let mut hay = vec![0x90u8; 7];
+        hay.extend_from_slice(&prologue);
+        hay.extend_from_slice(&[0x90; 5]);
+
+        let pat = Pattern::parse(CLOCK_SIG).expect("CLOCK_SIG parses");
+        assert_eq!(pat.find_all(&hay), vec![7], "sig lands at the function start");
+
+        // CLOCK_PROLOGUE is the opcode prefix we re-verify before writing.
+        assert_eq!(&prologue[..CLOCK_PROLOGUE.len()], CLOCK_PROLOGUE);
+    }
+
+    #[test]
+    fn clock_replacement_is_wellformed() {
+        // mov dword ptr [rcx],0 ; mov rax,rcx ; ret — 10 bytes, same length as
+        // the movzx/cmp/`ja` it overwrites.
+        assert_eq!(CLOCK_REPLACEMENT.len(), CLOCK_PROLOGUE.len() + 1);
+        assert_eq!(&CLOCK_REPLACEMENT[..2], &[0xC7, 0x01]); // mov dword [rcx], imm32
+        assert_eq!(&CLOCK_REPLACEMENT[2..6], &[0, 0, 0, 0]); // imm32 = 0 (tag 0)
+        assert_eq!(&CLOCK_REPLACEMENT[6..], &[0x48, 0x89, 0xC8, 0xC3]); // mov rax,rcx ; ret
     }
 }
